@@ -97,7 +97,7 @@
   (with-test-handler #(z/handled "Blocked.")
     (fn []
       (is (= "Blocked." (output-of #(z/v-take :sword))))
-      (is (not= :winner (get-in @z/world [:objects :sword :location]))))))
+      (is (not= @z/winner (get-in @z/world [:objects :sword :location]))))))
 
 (deftest print-then-nil-handler-does-not-pre-empt-take
   ;; The hazard `handled` exists to prevent: printing without returning truthy
@@ -105,7 +105,7 @@
   (with-test-handler #(println "Blocked.")
     (fn []
       (is (= "Blocked.\nTaken." (output-of #(z/v-take :sword))))
-      (is (= :winner (get-in @z/world [:objects :sword :location]))))))
+      (is (= @z/winner (get-in @z/world [:objects :sword :location]))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Handler/EDN consistency (#48 review S-1)
@@ -122,3 +122,75 @@
     (doseq [h handlers]
       (is (contains? edn-actions h)
           (str "object-action handler " h " matches no :action in 1dungeon.edn")))))
+
+;;; ---------------------------------------------------------------------------
+;;; SEE-INSIDE? — ZIL: gverbs.zil:1837 (#46)
+;;; ---------------------------------------------------------------------------
+
+(deftest see-inside-open-or-transparent-and-not-invisible
+  (is (z/see-inside? {:flags #{:openbit}}))
+  (is (z/see-inside? {:flags #{:transbit}}))
+  (is (not (z/see-inside? {:flags #{:contbit}})))
+  (is (not (z/see-inside? {:flags #{:openbit :invisible}}))))
+
+;;; ---------------------------------------------------------------------------
+;;; Object order — ZIL FIRST?/NEXT? order from the original story file (#46)
+;;; ---------------------------------------------------------------------------
+
+(deftest objects-in-follows-story-file-child-order
+  ;; Object tree of r88/840726: Living Room's children in FIRST?/NEXT? order.
+  (is (= [:trophy-case :sword :wooden-door :lamp :trap-door :rug]
+         (map key (z/objects-in :living-room))))
+  (is (= [:sandwich-bag :bottle] (map key (z/objects-in :kitchen-table))))
+  (is (= [:lunch :garlic] (map key (z/objects-in :sandwich-bag)))))
+
+(deftest move-puts-object-first-among-new-siblings
+  ;; Z-machine insert_obj: the moved object becomes the parent's first child.
+  (z/move! :sword :kitchen-table)
+  (is (= :kitchen-table (:location (z/get-object :sword))))
+  (is (= [:sword :sandwich-bag :bottle] (map key (z/objects-in :kitchen-table))))
+  (z/move! :lunch :kitchen-table)
+  (is (= [:lunch :sword :sandwich-bag :bottle] (map key (z/objects-in :kitchen-table)))))
+
+(deftest move-into-empty-location
+  (z/move! :sword :cellar)
+  (is (= [:sword] (map key (z/objects-in :cellar)))))
+
+;;; ---------------------------------------------------------------------------
+;;; PRINT-CONT — NDESCBIT inside a container (#46)
+;;; ---------------------------------------------------------------------------
+
+(deftest ndescbit-content-of-open-container-is-not-described
+  ;; PRINT-CONT skips NDESCBIT objects; the bottle then has nothing to show,
+  ;; so no "The glass bottle contains:" header either.
+  (swap! z/world update-in [:objects :water :flags] conj :ndescbit)
+  (reset! z/here :kitchen)
+  (z/update-lit!)
+  (is (= (str "On the table is an elongated brown sack, smelling of hot peppers.\n"
+              "A bottle is sitting on the table.")
+         (output-of z/describe-objects))))
+
+(deftest invisible-content-of-open-container-is-not-described
+  (swap! z/world update-in [:objects :water :flags] conj :invisible)
+  (reset! z/here :kitchen)
+  (z/update-lit!)
+  (is (not (str/includes? (output-of z/describe-objects) "water"))))
+
+(deftest ndescbit-container-contents-still-shown
+  ;; The kitchen table itself is NDESCBIT; PRINT-CONT recurses into it anyway.
+  (reset! z/here :kitchen)
+  (z/update-lit!)
+  (is (str/includes? (output-of z/describe-objects) "A bottle is sitting on the table.")))
+
+;;; ---------------------------------------------------------------------------
+;;; Inventory location — taken objects live in @winner, as ZIL MOVE ... WINNER
+;;; ---------------------------------------------------------------------------
+
+(deftest taken-lamp-lights-a-dark-room
+  ;; LIT? checks what WINNER carries; v-take must put the lamp there.
+  (reset! z/here :living-room)
+  (output-of #(z/v-take :lamp))
+  (is (= @z/winner (:location (z/get-object :lamp))))
+  (swap! z/world update-in [:objects :lamp :flags] conj :onbit)
+  (reset! z/here :cellar)
+  (is (z/lit?)))

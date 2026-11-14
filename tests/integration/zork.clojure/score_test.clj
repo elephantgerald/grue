@@ -171,18 +171,18 @@
 
 (deftest v-put-deposit-awards-score
   (swap! z/world assoc-in [:objects :advertisement :value] 5)
-  (swap! z/world assoc-in [:objects :advertisement :location] :winner)
+  (swap! z/world assoc-in [:objects :advertisement :location] @z/winner)
   (swap! z/world assoc-in [:objects :mailbox :flags] #{:contbit :openbit})
   (z/v-put :advertisement :mailbox)
   (is (= 5 @z/score)))
 
 (deftest v-put-deposit-score-awarded-once
   (swap! z/world assoc-in [:objects :advertisement :value] 5)
-  (swap! z/world assoc-in [:objects :advertisement :location] :winner)
+  (swap! z/world assoc-in [:objects :advertisement :location] @z/winner)
   (swap! z/world assoc-in [:objects :mailbox :flags] #{:contbit :openbit})
   (z/v-put :advertisement :mailbox)
   ;; Move it back and deposit again — :value is now 0, no second award
-  (swap! z/world assoc-in [:objects :advertisement :location] :winner)
+  (swap! z/world assoc-in [:objects :advertisement :location] @z/winner)
   (z/v-put :advertisement :mailbox)
   (is (= 5 @z/score)))
 

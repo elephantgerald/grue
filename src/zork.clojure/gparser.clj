@@ -57,14 +57,13 @@
 (defn- accessible? [obj-key]
   ;; An object is in scope if it is:
   ;;   - directly in the current room (@here)
-  ;;   - in player inventory: location = :winner (v-take sentinel) or @winner (:adventurer)
+  ;;   - in player inventory: location = @winner
   ;;   - inside an open/transparent container that is itself accessible
   (let [obj (get-in @world/world [:objects obj-key])
         loc (:location obj)]
     (cond
       (nil? loc) false
       (or (= loc @world/here)
-          (= loc :winner)
           (= loc @world/winner)) true
       ;; inside a container — container must itself be accessible and open/transparent
       :else (let [container (get-in @world/world [:objects loc])]
