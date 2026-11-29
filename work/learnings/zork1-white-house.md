@@ -30,16 +30,37 @@ ZIL MAZE-11-FCN M-ENTER (1actions.zil:833-835) calls `FCLEAR GRATE INVISIBLE` wh
 
 In ZIL's GOTO routine (gverbs.zil:2121-2136), the ordering is: M-ENTER action → SCORE-OBJ → V-FIRST-LOOK (room description). The endgame whisper from SCORE-OBJ therefore prints BEFORE the room description but AFTER M-ENTER side effects. Our Clojure `arrive!` combines M-ENTER and room description in one call, so `score-obj` currently fires after both. To match ZIL exactly, `arrive!` would need to be split into separate M-ENTER and description phases with `score-obj` in between. Noted as a known deviation — addressing it requires restructuring `arrive!`.
 
-## describe-objects: FDESC/LDESC Priority and NDESCBIT Semantics
-*From #3 — World objects · 2026-04-13*
+## Room Object Listing Is PRINT-CONT, Not a Single DESCRIBE-OBJECT Pass
+*From #3 — World objects · 2026-04-13 · rewritten #46 · 2026-11-14*
 
-ZIL's DESCRIBE-OBJECT priority (gverbs.zil:1693-1707):
-1. `:invisible` → suppress everything (object not visible)
-2. `:fdesc` → show if object is untouched (no `:touchbit`) AND not `:ndescbit`
-3. `:ldesc` → show if present (NDESCBIT does NOT suppress LDESC)
-4. generic "There is a X here." → show if not `:ndescbit`
+`describe-objects` is a port of ZIL PRINT-CONT (gverbs.zil:1750), which runs two passes over a location's children. Pass 1 prints the FDESC of each untouched, visible, non-NDESCBIT object and recurses into the ones you can see inside. Pass 2 hands every other visible, non-NDESCBIT object to DESCRIBE-OBJECT: FDESC if untouched, else LDESC, else "There is a X here." An NDESCBIT object is never described itself, but PRINT-CONT still recurses into it if it's open or transparent. That's how the kitchen table's contents appear. INVISIBLE hides an object completely. TOUCHBIT is set by ITAKE (take) and V-PUT, not by V-OPEN or V-LAMP-ON.
 
-Key implication: NDESCBIT suppresses FDESC and the generic fallback, but NOT LDESC. An object with `:ndescbit` + `:ldesc` WILL auto-describe via its LDESC. TOUCHBIT is set when the player handles an object; once set it causes FDESC to be skipped permanently (LDESC takes over). Any future changes to `describe-objects` must preserve this exact priority.
+*Superseded "NDESCBIT does NOT suppress LDESC: an object with :ndescbit + :ldesc WILL auto-describe" on 2026-11-14. That came from reading DESCRIBE-OBJECT alone. PRINT-CONT filters out NDESCBIT before DESCRIBE-OBJECT is called. No Zork I object ever has both flags (statically, or via the runtime FSETs on the axe, stiletto and rope), so the original can't show the difference. The observable part was checked with dfrotz: the NDESCBIT axe inside the troll isn't listed (`ndescbit-axe-held-by-troll-is-not-listed`).*
+
+## PRINT-CONT Quirk: FDESC-Pass Recursion Suppresses the Container Header
+*From #46 — describe-objects: show contents of open containers · 2026-11-14*
+
+When pass 1 recurses into an FDESC object and that prints something, it clears `1ST?`. Pass 2 then prints no FIRSTER header ("Sitting on the kitchen table is:") and describes the remaining objects at level 0. Verified in the original: with an untouched bottle and a touched sack on the kitchen table, LOOK shows the bottle block and then "There is a brown sack here." with no header. A faithful port reproduces this, so don't "fix" it.
+
+## Object Order Comes From the Story File, and MOVE Puts the Object First
+*From #46 — describe-objects: show contents of open containers · 2026-11-14*
+
+Room and container listings follow ZIL FIRST?/NEXT? order. Infocom's compiler did not keep definition order: the living room lists trophy case, sword, wooden door, lamp, trap door, rug. Each EDN object's `:order` is its sibling index in the r88 story file's object tree, read with `dev/ztree.py` and matched to EDN keys by (desc, parent desc). Every location change must go through `move!`, which (like Z-machine insert_obj) makes the object its new parent's first child. A dropped item lists first, and so does a lamp put in the case. New EDN objects need `:order` taken from `dev/ztree.py`; anything without one sorts as 0.
+
+## dfrotz Trims Trailing Whitespace — Check Exact Strings in the Story File
+*From #46 — describe-objects: show contents of open containers · 2026-11-14*
+
+dfrotz printed "Sitting on the kitchen table is:", but the story file's string is " is: " (0x902b, found with `dev/zfind.py`), as is FIRSTER's source. Dumb-frotz strips trailing spaces from each line. When a transcript and the ZIL disagree only on trailing whitespace, settle it with `dev/zfind.py` and cite the address in the test.
+
+## ZIL Line Breaks Inside Strings Are Spaces
+*From #46 — describe-objects: show contents of open containers · 2026-11-14*
+
+A newline inside a ZIL string literal (a source line wrap) compiles to a space. Only `|` is a real line break. 46 EDN strings and 3 M-LOOK strings in actions.clj had `\n` copied from source wraps; they were fixed against the story file. When transcribing ZIL text, join wrapped lines with a space.
+
+## Inventory Location Is @winner (:adventurer)
+*From #46 — describe-objects: show contents of open containers · 2026-11-14*
+
+Taken objects were moved to a `:winner` sentinel, but `lit?`/`objects-carried` looked in `:adventurer`, so a taken lamp never lit a room. ZIL MOVEs taken objects into WINNER, so carried objects now have `:location @winner`. Don't reintroduce `:winner` as a location.
 
 ## Darkness System: lit?, update-lit!, and load-world! Ordering
 *From #8 — Darkness and light source mechanic · 2026-04-14*
@@ -83,11 +104,6 @@ Verified against the original r88/840726 story file (dfrotz, `score` move counts
 When folding LANTERN into the dispatch system, only the burned-out (RMUNGBIT) checks moved to the `:lantern` handler — those return RTRUE to pre-empt the verb. The `lamp-power` reset to 185 stayed in `v-lamp-on`'s success branch, even though ZIL's `<ENABLE <INT I-LANTERN>>` (the fuel-countdown enable) technically lives in LANTERN. Reason: that LANTERN branch returns RFALSE (`<>`), so `v-lamp-on` runs regardless — keeping the reset there is behaviorally identical and avoids expanding scope past the issue's AC. If the lamp's ACTION ever needs to short-circuit on turn-on, revisit this.
 
 *Update 2026-09-25:* the reset itself is a bug, wherever it lives. Verified in the original: fuel is initialized once (`GO`: `QUEUE I-LANTERN 200`) and carries over across off/on. Lit-turn thresholds are 200 / 300 / 370 / 385 (burn-out: "You'd better have more light than from the brass lantern."). The turn-on turn uses fuel; the turn-off turn doesn't. Tracked as #52.
-
-## Container Contents Display is a Known Deviation (tracked as #46)
-*From #3 — World objects · 2026-04-13*
-
-The original Zork I shows items inside/on open containers when looking at a room (e.g., the bottle and sack on the kitchen table, the egg through the open nest in Up a Tree). Our `describe-objects` only calls `objects-in @here` — it does not recurse into open containers. This is a tracked deviation: see issue #46. Integration tests for rooms with container-held items should use `includes?` checks rather than exact string matching to avoid false failures when this is eventually implemented.
 
 ## Integration Tests Can Be Wrong: Re-verify Against the Original with dfrotz
 *From #48 audit · 2026-09-25*

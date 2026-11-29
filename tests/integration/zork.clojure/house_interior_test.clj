@@ -320,4 +320,4 @@
   (reset! z/here :living-room)
   (z/update-lit!)
   (is (= "Taken." (output-of #(do! "take sword"))))
-  (is (= :winner (get-in @z/world [:objects :sword :location]))))
+  (is (= @z/winner (get-in @z/world [:objects :sword :location]))))

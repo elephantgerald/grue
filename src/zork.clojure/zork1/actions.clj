@@ -49,12 +49,20 @@
       (throw (ex-info (str "Object not found in world: " obj-key) {:obj-key obj-key})))
     obj))
 
+;;; In ZIL FIRST?/NEXT? order: ascending :order (see the note in 1dungeon.edn).
 (defn objects-in [location-key]
-  (filter (fn [[_ obj]] (= (:location obj) location-key))
-          (:objects @world)))
+  (sort-by (fn [[_ obj]] (:order obj 0))
+           (filter (fn [[_ obj]] (= (:location obj) location-key))
+                   (:objects @world))))
 
 (defn objects-carried []
-  (objects-in :adventurer))
+  (objects-in @winner))
+
+;;; move! mirrors ZIL MOVE: like Z-machine insert_obj, the object becomes the
+;;; destination's first child, so it gets an :order below every sibling's.
+(defn move! [obj-key dest]
+  (let [first-order (reduce min 1 (map (fn [[_ o]] (:order o 0)) (objects-in dest)))]
+    (swap! world update-in [:objects obj-key] assoc :location dest :order (dec first-order))))
 
 ;;; flag? mirrors ZIL FSET?
 (defn flag? [obj flag]
@@ -98,7 +106,7 @@
       ;; fnil dec 185 provides a safe fallback but should never trigger in normal play.
       (swap! lamp-power (fnil dec 185))
       (let [power    @lamp-power
-            visible? (#{:adventurer @here} (:location lamp))]
+            visible? (#{@winner @here} (:location lamp))]
         (cond
           (< power 0)
           (do (swap! world update-in [:objects :lamp :flags] disj :onbit)
@@ -248,7 +256,7 @@
 (defmethod room-action :kitchen-fcn [_ msg]
   (when (= msg :m-look)
     (let [window (get-object :kitchen-window)]
-      (print "You are in the kitchen of the white house. A table seems to\nhave been used recently for the preparation of food. A passage\nleads to the west and a dark staircase can be seen leading\nupward. A dark chimney leads down and to the east is a small\nwindow which is ")
+      (print "You are in the kitchen of the white house. A table seems to have been used recently for the preparation of food. A passage leads to the west and a dark staircase can be seen leading upward. A dark chimney leads down and to the east is a small window which is ")
       (if (flag? window :openbit)
         (println "open.")
         (println "slightly ajar.")))))
@@ -260,7 +268,7 @@
   (when (= msg :m-look)
     (let [rug-moved  @rug-moved
           door-open  (flag? (get-object :trap-door) :openbit)]
-      (print "You are in the living room. There is a doorway to the east, a wooden\ndoor with strange gothic lettering to the west, which appears to be\nnailed shut, a trophy case, ")
+      (print "You are in the living room. There is a doorway to the east, a wooden door with strange gothic lettering to the west, which appears to be nailed shut, a trophy case, ")
       (println (cond
                  (and rug-moved door-open) "and a rug lying beside an open trap door."
                  rug-moved                 "and a closed trap door at your feet."
@@ -273,7 +281,7 @@
 (defmethod room-action :cellar-fcn [_ msg]
   (case msg
     :m-look
-    (println "You are in a dark and damp cellar with a narrow passageway leading\nnorth, and a crawlway to the south. On the west is the bottom of a\nsteep metal ramp which is unclimbable.")
+    (println "You are in a dark and damp cellar with a narrow passageway leading north, and a crawlway to the south. On the west is the bottom of a steep metal ramp which is unclimbable.")
 
     :m-enter
     (let [trap (get-object :trap-door)]
@@ -439,21 +447,106 @@
 ;;; Rooms with :ldesc print it directly. Rooms with :action call the handler.
 ;;; ---------------------------------------------------------------------------
 
-;;; ZIL DESCRIBE-OBJECT priority (gverbs.zil:1693-1707):
-;;;   :invisible   → suppress always (object not visible)
-;;;   :fdesc       → show if object is untouched (no :touchbit) and not :ndescbit
-;;;   :ldesc       → show if present (not suppressed by :ndescbit)
-;;;   generic      → "There is a X here." if not :ndescbit
-;;; Note: ZIL also shows fdesc of open containers' contents — not yet implemented (#46).
+;;; Room object listing, ported from ZIL DESCRIBE-OBJECTS, PRINT-CONT,
+;;; DESCRIBE-OBJECT, FIRSTER and SEE-INSIDE? (gverbs.zil:1681-1840).
+;;; Not ported, since nothing uses them yet: vehicles (PRINT-CONT's AV), DESCFCN
+;;; (only BAT has one), and inventory listing (INV?, FIRSTER's "You are carrying:",
+;;; " (being worn)"). v-inventory does its own listing.
+
+(def ^:private indents ["" "  " "    " "      " "        " "          "]) ; ZIL INDENTS
+
+(defn see-inside? [obj]
+  (and (not (flag? obj :invisible))
+       (or (flag? obj :transbit) (flag? obj :openbit))))
+
+(defn- untouched-fdesc [obj]
+  (when-not (flag? obj :touchbit) (:fdesc obj)))
+
+;;; Prints a container's header line. Truthy when it printed one; a room gets none.
+(defn- firster [obj-key level]
+  (let [obj (get-in @world [:objects obj-key])]
+    (cond
+      (= obj-key :trophy-case)
+      (do (println "Your collection of treasures consists of:") true)
+
+      obj
+      (do (print (get indents (max level 0)))
+          (println (cond (flag? obj :surfacebit) (str "Sitting on the " (:desc obj) " is: ")
+                         (flag? obj :actorbit)   (str "The " (:desc obj) " is holding: ")
+                         :else                   (str "The " (:desc obj) " contains:")))
+          true))))
+
+(declare print-cont)
+
+;;; Level 0 is the room itself: FDESC/LDESC or "There is a X here.". Deeper
+;;; levels are indented list entries under a FIRSTER header.
+(defn- describe-object [obj-key level]
+  (let [obj (get-object obj-key)
+        lit (when (flag? obj :onbit) " (providing light)")]
+    (println
+     (cond
+       (and (zero? level) (or (untouched-fdesc obj) (:ldesc obj)))
+       (or (untouched-fdesc obj) (:ldesc obj))
+
+       (zero? level) (str "There is a " (:desc obj) " here" lit ".")
+       :else         (str (get indents level) "A " (:desc obj) lit)))
+    (when (and (see-inside? obj) (seq (objects-in obj-key)))
+      (print-cont obj-key level))))
+
+;;; PRINT-CONT's first pass: untouched FDESCs, and what can be seen inside
+;;; those objects. Returns the flags the second pass starts from: ZIL 1ST? and
+;;; SHIT, named :first? and :quiet? here.
+(defn- print-fdescs [contents]
+  (reduce (fn [st [k o]]
+            (if-not (and (not (flag? o :invisible)) (untouched-fdesc o))
+              st
+              (let [printed? (when-not (flag? o :ndescbit)
+                               (println (:fdesc o))
+                               true)
+                    nested?  (and (see-inside? o)
+                                  (seq (objects-in k))
+                                  (print-cont k 0))]
+                (cond-> st
+                  printed? (assoc :quiet? false)
+                  nested?  (assoc :first? false)))))
+          {:first? true :quiet? true}
+          contents))
+
+;;; PRINT-CONT: lists the visible contents of obj-key. Truthy if it printed
+;;; anything. After the FDESC pass, it describes the remaining objects, with the
+;;; FIRSTER header before the first of them. A quirk of the original: if the
+;;; FDESC pass printed a container's contents, the header is skipped.
+(defn print-cont [obj-key level]
+  (let [contents (objects-in obj-key)]
+    (if (empty? contents)
+      true ; ZIL: <COND (<NOT <SET Y <FIRST? .OBJ>>> <RTRUE>)>
+      (loop [[[k o] & more] contents
+             {:keys [first? quiet? level] :as st} (assoc (print-fdescs contents) :level level)]
+        (cond
+          (nil? k)
+          (not (and first? quiet?))
+
+          (or (flag? o :invisible) (untouched-fdesc o))
+          (recur more st)
+
+          (not (flag? o :ndescbit))
+          (let [level (if first?
+                        (inc (if (firster obj-key level) (max level 0) level))
+                        level)
+                level (max level 0)]
+            (describe-object k level)
+            (recur more (assoc st :first? false :level level)))
+
+          (and (seq (objects-in k)) (see-inside? o))
+          (do (print-cont k (inc level))
+              (recur more st))
+
+          :else
+          (recur more st))))))
+
 (defn describe-objects []
-  (doseq [[_ obj] (objects-in @here)]
-    (when-not (flag? obj :invisible)
-      (cond
-        (and (:fdesc obj)
-             (not (flag? obj :touchbit))
-             (not (flag? obj :ndescbit))) (println (:fdesc obj))
-        (:ldesc obj)                      (println (:ldesc obj))
-        (not (flag? obj :ndescbit))       (println (str "There is a " (:desc obj) " here."))))))
+  (when (seq (objects-in @here))
+    (print-cont @here -1)))
 
 ;;; ZIL DESCRIBE-ROOM (gverbs.zil:1637): returns false (no-op) when dark.
 ;;; Touchbit is NOT set in darkness — only set when player can actually see the room.
@@ -529,7 +622,7 @@
       (nil? container)
       (println "I don't know what you mean.")
 
-      (not (= (:location obj) :winner))
+      (not= (:location obj) @winner)
       (println "You're not holding that.")
 
       (not (flag? container :contbit))
@@ -540,7 +633,8 @@
 
       :else
       (do
-        (swap! world assoc-in [:objects obj-key :location] container-key)
+        (move! obj-key container-key)
+        (swap! world update-in [:objects obj-key :flags] (fnil conj #{}) :touchbit)
         (score-obj obj-key)
         (println "Done.")
         :turn))))
@@ -548,7 +642,7 @@
 ;;; ---------------------------------------------------------------------------
 ;;; V-TAKE — ZIL: ROUTINE V-TAKE + ITAKE
 ;;; TRYTAKEBIT: run the object's ACTION first — truthy return, stop.
-;;; TAKEBIT:    move to player inventory (:winner).
+;;; TAKEBIT:    move to player inventory (@winner, as ZIL MOVE ... WINNER).
 ;;; Known deviation: ZIL PERFORM applies PRSO's ACTION for every object before
 ;;; V-TAKE runs, and V-TAKE/ITAKE never test TRYTAKEBIT (it is a parser and
 ;;; V-PUT flag). Gating dispatch on :trytakebit here is a local shortcut.
@@ -558,7 +652,7 @@
   (let [obj (get-object obj-key)]
     (cond
       ;; already carrying it
-      (= (:location obj) :winner)
+      (= (:location obj) @winner)
       (println "You already have that.")
 
       ;; TRYTAKEBIT — give the object's ACTION a chance to block it
@@ -569,7 +663,10 @@
 
       ;; TAKEBIT — take it; award any pickup score (ZIL: SCORE-OBJ in ITAKE)
       (flag? obj :takebit)
-      (do (swap! world assoc-in [:objects obj-key :location] :winner)
+      ;; ITAKE: MOVE, FCLEAR NDESCBIT, FSET TOUCHBIT (gverbs.zil:1948-1950)
+      (do (move! obj-key @winner)
+          (swap! world update-in [:objects obj-key :flags]
+                 #(-> (or % #{}) (disj :ndescbit) (conj :touchbit)))
           (score-obj obj-key)
           (println "Taken.")
           :turn)
@@ -582,7 +679,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (defn v-inventory []
-  (let [carrying (seq (objects-in :winner))]
+  (let [carrying (seq (objects-carried))]
     (if-not carrying
       (println "You are empty-handed.")
       (do
@@ -596,13 +693,13 @@
 
 (defn v-drop [obj-key]
   (let [obj (get-object obj-key)]
-    (if (not= (:location obj) :winner)
+    (if (not= (:location obj) @winner)
       ;; ZIL: DROP's syntax has HAVE, so the parser rejects this before V-DROP
       ;; runs — a parser failure, which costs no turn.
       (do (println "You're not holding that.")
           :parse-fail)
       (do
-        (swap! world assoc-in [:objects obj-key :location] @here)
+        (move! obj-key @here)
         (println "Dropped.")
         :turn))))
 
@@ -634,7 +731,7 @@
       (nil? obj)
       (println "I don't see that here.")
 
-      (not (#{@here :winner} (:location obj)))
+      (not (#{@here @winner} (:location obj)))
       (println "I don't see that here.")
 
       :else
